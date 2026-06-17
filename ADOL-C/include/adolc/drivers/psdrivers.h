@@ -20,6 +20,7 @@
 #include <adolc/drivers/absnormalform.h>
 #include <adolc/interfaces.h>
 #include <adolc/internal/common.h>
+#include <functional>
 #include <span>
 
 namespace ADOLC {
@@ -64,6 +65,7 @@ ADOLC_API int abs_normal<UpdateConsts::False>(short tapeId,
                                               AbsNormalForm &anf);
 
 } // namespace ADOLC
+
 BEGIN_C_DECLS
 
 /****************************************************************************/
@@ -185,6 +187,42 @@ ADOLC_API inline int abs_normal(short tag, int m, int n, int swchk,
   return abs_normal(tag, m, n, swchk, x.data(), y.data(), z.data(), Y.data(),
                     J.data(), Z.data(), L.data());
 };
+
+namespace ADOLC {
+
+// ---------------------------------------------------------
+// ABS_NORMAL_REDUCED
+// ---------------------------------------------------------
+
+int _abs_normal_reduced(
+    short tapeId, std::span<double> x, ReducedAbsNormalForm &anf,
+    std::function<std::vector<bool>(std::span<double>, std::span<double>)>
+        callback);
+
+template <UpdateConsts Update>
+int abs_normal_reduced(
+    short tapeId, std::span<double> x, ReducedAbsNormalForm &anf,
+    std::function<std::vector<bool>(std::span<double>, std::span<double>)>
+        callback) {
+
+  int rc = _abs_normal_reduced(tapeId, x, anf, callback);
+
+  if constexpr (Update == UpdateConsts::True) {
+    anf.updateCy();
+    anf.updateCz();
+  }
+
+  return rc;
+}
+
+inline int abs_normal_reduced(
+    short tapeId, std::span<double> x, ReducedAbsNormalForm &anf,
+    std::function<std::vector<bool>(std::span<double>, std::span<double>)>
+        callback) {
+  return abs_normal_reduced<UpdateConsts::True>(tapeId, x, anf, callback);
+}
+
+} // namespace ADOLC
 
 /****************************************************************************/
 
