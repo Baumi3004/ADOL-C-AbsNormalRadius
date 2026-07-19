@@ -186,7 +186,7 @@ int abs_normal<UpdateConsts::False>(short tapeId, std::span<const double> x,
 
 int _abs_normal_reduced(
     short tapeId, std::span<double> x, ReducedAbsNormalForm &anf,
-    std::function<std::vector<bool>(std::span<double>, std::span<double>)>
+    std::function<std::vector<bool>(std::span<double> z, std::span<double> x)>
         callback) {
 
   const auto shapes = anf.dims();
@@ -200,6 +200,15 @@ int _abs_normal_reduced(
       std::count(isAlmostActive.begin(), isAlmostActive.end(), true);
 
   anf.resize(shapes.m, shapes.n, numAlmostActive, s);
+
+  {
+    size_t activeIdx = 0;
+    for (size_t i = 0; i < s; ++i) {
+      if (isAlmostActive[i]) {
+        anf.z[activeIdx++] = anf.z_full[i];
+      }
+    }
+  }
 
   std::vector<double> lagrange_mem((shapes.m + numAlmostActive) * (shapes.m),
                                    0.0);

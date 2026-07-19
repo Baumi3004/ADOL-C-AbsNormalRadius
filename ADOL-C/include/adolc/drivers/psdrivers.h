@@ -196,14 +196,12 @@ namespace ADOLC {
 
 int _abs_normal_reduced(
     short tapeId, std::span<double> x, ReducedAbsNormalForm &anf,
-    std::function<std::vector<bool>(std::span<double>, std::span<double>)>
-        callback);
+    std::function<std::vector<bool>(std::span<double> z, std::span<double> x)> callback);
 
 template <UpdateConsts Update>
 int abs_normal_reduced(
     short tapeId, std::span<double> x, ReducedAbsNormalForm &anf,
-    std::function<std::vector<bool>(std::span<double>, std::span<double>)>
-        callback) {
+    std::function<std::vector<bool>(std::span<double> z, std::span<double> x)> callback) {
 
   int rc = _abs_normal_reduced(tapeId, x, anf, callback);
 
@@ -217,8 +215,7 @@ int abs_normal_reduced(
 
 inline int abs_normal_reduced(
     short tapeId, std::span<double> x, ReducedAbsNormalForm &anf,
-    std::function<std::vector<bool>(std::span<double>, std::span<double>)>
-        callback) {
+    std::function<std::vector<bool>(std::span<double> z, std::span<double> x)> callback) {
   return abs_normal_reduced<UpdateConsts::True>(tapeId, x, anf, callback);
 }
 
