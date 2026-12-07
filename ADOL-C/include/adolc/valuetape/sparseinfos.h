@@ -12,6 +12,24 @@
 namespace ADOLC::Sparse {
 template <CompressionMode CM>
 void generateSeedJac(int, int, const std::span<uint *>, double ***, int *) {};
+
+/**
+ * @brief CRS pattern of a reduced sparse abs-normal form.
+ *
+ * Rows are ordered as `[y ; z_active]` and columns as `[x ; |z_active|]`.
+ * `activeMap[j]` is the compact active index of full switch `j`, or `-1` if
+ * switch `j` is inactive.
+ */
+struct ReducedPattern {
+  std::vector<uint> rowptr;
+  std::vector<uint> colidx;
+  std::vector<int> activeMap;
+  SparseShape counts;
+
+  size_t rows() const { return rowptr.empty() ? 0 : rowptr.size() - 1; }
+  size_t nnz() const { return colidx.size(); }
+};
+
 /**
  * @brief Cached sparse Jacobian recovery data stored on a tape.
  *
@@ -109,6 +127,23 @@ struct ADOLC_API SparseJacInfos {
    * automatically and filled with block-local coordinates.
    */
   void recoverANF(SparseANF &sparseANF, int indep, int numSwitches) const;
+
+  /**
+   * @brief Derive the compact CRS pattern of a reduced abs-normal form.
+   *
+   * The cached full pattern `JP_` must already be available. Inactive
+   * switching columns are eliminated structurally by replacing them with the
+   * support of their switching row (lower-triangular substitution); active
+   * switching rows/columns are remapped to compact indices.
+   *
+   * @param isAlmostActive Active mask over all `numSwitches` switches.
+   * @param depen          Number of dependent variables `m`.
+   * @param indep          Number of independent variables `n`.
+   * @param numSwitches    Total number of switches `s_full`.
+   */
+  ReducedPattern reducedPattern(const std::vector<bool> &isAlmostActive,
+                                size_t depen, size_t indep,
+                                size_t numSwitches) const;
 };
 
 /**

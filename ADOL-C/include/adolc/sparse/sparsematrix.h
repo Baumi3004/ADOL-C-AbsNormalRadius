@@ -326,6 +326,89 @@ struct SparseANF {
   }
 };
 
+/**
+ * @brief Structural dimensions of a reduced sparse abs-normal form.
+ *
+ * In addition to the four block nonzero counts, this shape records the
+ * structural matrix dimensions and the full number of switching variables
+ * (`s_full`) before the reduction.
+ */
+struct ReducedSparseShape : ANFShape {
+  size_t m{0};
+  size_t n{0};
+  size_t s{0};
+  size_t s_full{0};
+  SparseShape nnz{};
+
+  constexpr ReducedSparseShape() = default;
+  constexpr ReducedSparseShape(size_t m, size_t n, size_t s, size_t s_full,
+                               SparseShape nnz = {})
+      : m(m), n(n), s(s), s_full(s_full), nnz(nnz) {}
+};
+
+/**
+ * @brief Sparse abs-normal form restricted to the almost-active switches.
+ *
+ * Only the `s` almost-active switching variables are represented as outputs
+ * and columns. Their values are stored in `z`, while `z_full` keeps the values
+ * of all recorded switching variables. The four blocks use block-local
+ * coordinates, exactly like `SparseANF`.
+ */
+struct ReducedSparseANF : SparseANF {
+  using Shape = ReducedSparseShape;
+
+  Shape reducedShape{};
+
+  /// Switching-variable values for all switches recorded on the tape.
+  std::vector<double> z_full;
+
+  ~ReducedSparseANF() = default;
+  ReducedSparseANF() = default;
+
+  explicit ReducedSparseANF(Shape dims) { resize(dims); }
+
+  ReducedSparseANF(ReducedSparseANF &&) = default;
+  ReducedSparseANF &operator=(ReducedSparseANF &&) = default;
+
+  ReducedSparseANF(const ReducedSparseANF &) = default;
+  ReducedSparseANF &operator=(const ReducedSparseANF &) = default;
+
+  bool empty() const {
+    return SparseANF::empty() && z_full.empty() && y.empty() && z.empty();
+  }
+
+  void clear() {
+    SparseANF::clear();
+    y.clear();
+    z.clear();
+    z_full.clear();
+    reducedShape = {};
+  }
+
+  Shape dims() const { return reducedShape; }
+
+  /**
+   * @brief Resize all blocks and dense vectors for a reduced abs-normal form.
+   */
+  void resize(Shape dims) {
+    reducedShape = dims;
+    SparseANF::shape = dims.nnz;
+    Y.resize(dims.nnz.y);
+    J.resize(dims.nnz.j);
+    Z.resize(dims.nnz.z);
+    L.resize(dims.nnz.l);
+    y.resize(dims.m, 0.0);
+    z.resize(dims.s, 0.0);
+    cy.resize(dims.m, 0.0);
+    cz.resize(dims.s, 0.0);
+    z_full.resize(dims.s_full, 0.0);
+  }
+
+  void resize(size_t m, size_t n, size_t s, size_t s_full, SparseShape nnz) {
+    resize(Shape(m, n, s, s_full, nnz));
+  }
+};
+
 } // namespace ADOLC::Sparse
 
 #endif // ADOLC_SPARSE_MATRIX_H

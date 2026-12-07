@@ -23,8 +23,11 @@ package.
 #include <adolc/tape_interface.h>
 #include <adolc/valuetape/sparseinfos.h>
 #include <adolc/valuetape/valuetape.h>
+#include <chrono>
 #include <cmath>
 #include <cstddef>
+#include <exception>
+#include <functional>
 #include <span>
 #include <utility>
 #include <vector>
@@ -1082,6 +1085,307 @@ ADOLC_API int sparse_jac(short tag, int depen, int indep, int numSwitches,
   }
   return computeSparseJac<MH>(tag, depen, indep, numSwitches, basepoint,
                               sparseANF);
+}
+
+inline double sparseProfileNow() {
+  return std::chrono::duration<double>(
+             std::chrono::steady_clock::now().time_since_epoch())
+      .count();
+}
+
+/**
+ * @brief Cache for the mask-dependent part of a reduced sparse ANF recovery.
+ *
+ * The full pattern (`JP_` of the tape) is mask-independent, but the reduced
+ * pattern and its ColPack coloring/seed depend on the almost-active mask.
+ * Keeping this cache allows repeated solves with the same mask to skip pattern
+ * derivation and coloring.
+ */
+struct ReducedSparseJacCache {
+  SparseJacInfos infos;
+  ReducedPattern pattern;
+  std::vector<bool> mask;
+  size_t depen{0};
+  size_t indep{0};
+  size_t numSwitches{0};
+  int numActive{0};
+  bool valid{false};
+  long long hits{0};
+  long long misses{0};
+  long long rebuilds{0};
+  double t_full_pattern{0.0};
+  double t_pattern{0.0};
+  double t_coloring{0.0};
+  double t_forward{0.0};
+  double t_reverse{0.0};
+  double t_recovery{0.0};
+  double t_consts{0.0};
+};
+
+/**
+ * @brief Compute the sparse extended Jacobian of a reduced abs-normal form.
+ *
+ * Only the switches flagged in @p isAlmostActive are retained as outputs and
+ * columns. Inactive switching columns are eliminated structurally from the
+ * cached full pattern using lower-triangular substitution, and the resulting
+ * compact pattern is colored and recovered with `fov_pl_reverse_reduced`.
+ *
+ * @param tag            Tape identifier.
+ * @param depen          Number of dependent variables `y`.
+ * @param indep          Number of independent variables `x`.
+ * @param numSwitches    Total number of switches recorded on the tape.
+ * @param repeat         If 0: rebuild the full pattern/seed metadata. If >0:
+ *                       reuse the cached full pattern.
+ * @param basepoint      Independent basepoint values.
+ * @param[in,out] sparseANF
+ *                       Reduced sparse abs-normal container.
+ * @param isAlmostActive Active mask of size `numSwitches`.
+ * @param[in,out] cache  Cache for the reduced pattern and its coloring/seed.
+ *
+ * @return 0 or a positive driver status on success, negative on failure.
+ */
+template <PiecewiseLinear PL = PiecewiseLinear{},
+          MemoryHandler MH = MemoryHandler::Auto>
+ADOLC_API int sparse_jac_reduced(
+    short tag, int depen, int indep, int numSwitches, int repeat,
+    const double *basepoint, ReducedSparseANF &sparseANF,
+    std::function<std::vector<bool>(std::span<double>, std::span<double>)>
+        callback,
+    ReducedSparseJacCache &cache) {
+
+  using namespace detail;
+  if (depen < 0 || indep < 0 || numSwitches < 0) {
+    printf(" ADOL-C error in sparse_jac_reduced(): negative dimensions \n");
+    return -3;
+  }
+
+  ValueTape &tape = findTape(tag);
+  int ret_val = 0;
+  if (repeat == 0) {
+    const double t0 = sparseProfileNow();
+    ret_val =
+        buildJacPatternAndSeed<PL>(tag, depen, indep, numSwitches, basepoint);
+    cache.t_full_pattern += sparseProfileNow() - t0;
+    cache.valid = false;
+  } else
+    ret_val = ensureSparseJacCacheInitialized(tape);
+  if (ret_val < 0) {
+    printf(" ADOL-C error in sparse_jac_reduced() \n");
+    return ret_val;
+  }
+
+  // Evaluate the primal values once. The callback uses z_full to decide which
+  // switches are almost active, so call it before the mask-dependent cache.
+  std::vector<double> y(static_cast<size_t>(depen));
+  std::vector<double> z_full(static_cast<size_t>(numSwitches));
+  {
+    const double t0 = sparseProfileNow();
+    ret_val = zos_pl_forward(tag, depen, indep, 1, basepoint, y.data(),
+                             z_full.data());
+    cache.t_forward += sparseProfileNow() - t0;
+  }
+  if (ret_val < 0)
+    return ret_val;
+
+  std::vector<double> x_copy(basepoint, basepoint + indep);
+  std::vector<bool> isAlmostActive =
+      callback(std::span<double>(z_full), std::span<double>(x_copy));
+  if (static_cast<int>(isAlmostActive.size()) != numSwitches) {
+    printf(" ADOL-C error in sparse_jac_reduced(): active mask size mismatch "
+           "(expected %d, got %zu) \n",
+           numSwitches, isAlmostActive.size());
+    return -3;
+  }
+
+  const bool mask_changed =
+      !cache.valid || cache.mask != isAlmostActive ||
+      cache.depen != static_cast<size_t>(depen) ||
+      cache.indep != static_cast<size_t>(indep) ||
+      cache.numSwitches != static_cast<size_t>(numSwitches);
+  if (mask_changed) {
+    ++cache.misses;
+    ++cache.rebuilds;
+    ReducedPattern pattern;
+    const double t_pattern_start = sparseProfileNow();
+    try {
+      pattern = tape.sJInfos().reducedPattern(
+          isAlmostActive, static_cast<size_t>(depen),
+          static_cast<size_t>(indep), static_cast<size_t>(numSwitches));
+    } catch (const std::exception &e) {
+      printf(" ADOL-C error in sparse_jac_reduced(): %s \n", e.what());
+      return -3;
+    }
+
+    cache.t_pattern += sparseProfileNow() - t_pattern_start;
+    const int numActive = static_cast<int>(pattern.rows()) - depen;
+    if (numActive < 0) {
+      printf(" ADOL-C error in sparse_jac_reduced(): invalid reduced pattern "
+             "\n");
+      return -3;
+    }
+
+    // Build a local ColPack state for the compact reduced pattern. The tape's
+    // full-pattern cache remains untouched for later repeat calls.
+    const double t_coloring_start = sparseProfileNow();
+    SparseJacInfos reducedInfos;
+    std::vector<uint *> reducedRows(pattern.rows());
+    for (size_t r = 0; r < pattern.rows(); ++r) {
+      const size_t begin = pattern.rowptr[r];
+      const size_t end = pattern.rowptr[r + 1];
+      const size_t count = end - begin;
+      uint *row = new uint[count + 1];
+      row[0] = static_cast<uint>(count);
+      for (size_t c = 0; c < count; ++c)
+        row[c + 1] = pattern.colidx[begin + c];
+      reducedRows[r] = row;
+    }
+    reducedInfos.setJP(std::move(reducedRows));
+    reducedInfos.nnzIn_ = static_cast<int>(pattern.nnz());
+    reducedInfos.initColoring(depen + numActive, indep + numActive);
+    reducedInfos.generateSeedJac("ROW_PARTIAL_DISTANCE_TWO");
+    reducedInfos.seedClms_ = indep + numActive;
+    cache.t_coloring += sparseProfileNow() - t_coloring_start;
+    if (reducedInfos.Seed_ == nullptr) {
+      printf(" ADOL-C error in sparse_jac_reduced(): seed generation failed "
+             "\n");
+      return -3;
+    }
+
+    cache.infos = std::move(reducedInfos);
+    cache.pattern = std::move(pattern);
+    cache.mask = isAlmostActive;
+    cache.depen = static_cast<size_t>(depen);
+    cache.indep = static_cast<size_t>(indep);
+    cache.numSwitches = static_cast<size_t>(numSwitches);
+    cache.numActive = numActive;
+    cache.valid = true;
+  } else {
+    ++cache.hits;
+  }
+
+  const int numActive = cache.numActive;
+  const auto &pattern = cache.pattern;
+
+  if constexpr (MH == MemoryHandler::Manual) {
+    const auto dims = sparseANF.dims();
+    if (dims.m != static_cast<size_t>(depen) ||
+        dims.n != static_cast<size_t>(indep) ||
+        dims.s != static_cast<size_t>(numActive) ||
+        dims.s_full != static_cast<size_t>(numSwitches) ||
+        dims.nnz.y != pattern.counts.y || dims.nnz.j != pattern.counts.j ||
+        dims.nnz.z != pattern.counts.z || dims.nnz.l != pattern.counts.l) {
+      printf(" ADOL-C error in sparse_jac_reduced(): ReducedSparseANF shape "
+             "mismatch for MemoryHandler::Manual \n");
+      return -3;
+    }
+  } else {
+    sparseANF.resize(ReducedSparseANF::Shape{
+        static_cast<size_t>(depen), static_cast<size_t>(indep),
+        static_cast<size_t>(numActive), static_cast<size_t>(numSwitches),
+        pattern.counts});
+  }
+
+  sparseANF.y = std::move(y);
+
+  {
+    size_t activeIdx = 0;
+    for (int i = 0; i < numSwitches; ++i) {
+      if (isAlmostActive[i])
+        sparseANF.z[activeIdx++] = z_full[static_cast<size_t>(i)];
+    }
+  }
+  sparseANF.z_full = std::move(z_full);
+
+  SparseJacInfos &reducedInfos = cache.infos;
+  const int seedRows = reducedInfos.seedRows_;
+  reducedInfos.B_ = Matrix<double>{static_cast<size_t>(seedRows),
+                                   static_cast<size_t>(reducedInfos.seedClms_)};
+
+  std::vector<double *> results(seedRows);
+  std::vector<double *> resultsSwitch(seedRows);
+  std::vector<double *> seedResults(seedRows);
+  std::vector<double *> seedSwitches(seedRows);
+  for (int i = 0; i < seedRows; ++i) {
+    results[i] = reducedInfos.B_[i];
+    resultsSwitch[i] = reducedInfos.B_[i] + indep;
+    seedResults[i] = reducedInfos.Seed_[i];
+    seedSwitches[i] = reducedInfos.Seed_[i] + depen;
+  }
+
+  std::vector<bool> activeMask(isAlmostActive);
+  {
+    const double t0 = sparseProfileNow();
+    ret_val = fov_pl_reverse_reduced(
+        tag, depen, indep, numSwitches, seedRows, seedResults.data(),
+        seedSwitches.data(), results.data(), resultsSwitch.data(), numActive,
+        activeMask);
+    cache.t_reverse += sparseProfileNow() - t0;
+  }
+  if (ret_val < 0)
+    return ret_val;
+
+  {
+    const double t0 = sparseProfileNow();
+    reducedInfos.recoverANFUserMem(sparseANF, indep, numActive);
+    cache.t_recovery += sparseProfileNow() - t0;
+  }
+  {
+    const double t0 = sparseProfileNow();
+    sparseANF.updateCy();
+    sparseANF.updateCz();
+    cache.t_consts += sparseProfileNow() - t0;
+  }
+  return ret_val;
+}
+
+/**
+ * @brief Mask-based overload using a caller-owned reduced-pattern cache.
+ */
+template <PiecewiseLinear PL = PiecewiseLinear{},
+          MemoryHandler MH = MemoryHandler::Auto>
+ADOLC_API int sparse_jac_reduced(short tag, int depen, int indep,
+                                 int numSwitches, int repeat,
+                                 const double *basepoint,
+                                 ReducedSparseANF &sparseANF,
+                                 const std::vector<bool> &isAlmostActive,
+                                 ReducedSparseJacCache &cache) {
+  auto callback = [&isAlmostActive](std::span<double>, std::span<double>) {
+    return isAlmostActive;
+  };
+  return sparse_jac_reduced<PL, MH>(tag, depen, indep, numSwitches, repeat,
+                                    basepoint, sparseANF, callback, cache);
+}
+
+/**
+ * @brief Callback-based overload using a temporary reduced-pattern cache.
+ */
+template <PiecewiseLinear PL = PiecewiseLinear{},
+          MemoryHandler MH = MemoryHandler::Auto>
+ADOLC_API int sparse_jac_reduced(
+    short tag, int depen, int indep, int numSwitches, int repeat,
+    const double *basepoint, ReducedSparseANF &sparseANF,
+    std::function<std::vector<bool>(std::span<double>, std::span<double>)>
+        callback) {
+  ReducedSparseJacCache cache;
+  return sparse_jac_reduced<PL, MH>(tag, depen, indep, numSwitches, repeat,
+                                    basepoint, sparseANF, std::move(callback),
+                                    cache);
+}
+
+/**
+ * @brief Mask-based overload using a temporary reduced-pattern cache.
+ */
+template <PiecewiseLinear PL = PiecewiseLinear{},
+          MemoryHandler MH = MemoryHandler::Auto>
+ADOLC_API int sparse_jac_reduced(short tag, int depen, int indep,
+                                 int numSwitches, int repeat,
+                                 const double *basepoint,
+                                 ReducedSparseANF &sparseANF,
+                                 const std::vector<bool> &isAlmostActive) {
+  ReducedSparseJacCache cache;
+  return sparse_jac_reduced<PL, MH>(tag, depen, indep, numSwitches, repeat,
+                                    basepoint, sparseANF, isAlmostActive,
+                                    cache);
 }
 
 /**

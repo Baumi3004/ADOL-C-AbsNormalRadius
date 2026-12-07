@@ -3,7 +3,11 @@
 #include <adolc/adalloc.h>
 #include <adolc/sparse/sparsematrix.h>
 #include <adolc/valuetape/sparseinfos.h>
+#include <cstdint>
 #include <span>
+#include <stdexcept>
+#include <utility>
+#include <vector>
 namespace ADOLC::Sparse {
 
 template <>
@@ -256,6 +260,118 @@ void SparseJacInfos::recoverANF(SparseANF &sparseANF, int indep,
   assert(depen >= 0);
   sparseANF.resize(countSparseANFEntries(JP_, depen, indep));
   recoverANFUserMem(sparseANF, indep, numSwitches);
+}
+
+ReducedPattern SparseJacInfos::reducedPattern(
+    const std::vector<bool> &isAlmostActive, size_t depen, size_t indep,
+    size_t numSwitches) const {
+  if (isAlmostActive.size() != numSwitches)
+    throw std::invalid_argument(
+        "reducedPattern: active mask size does not match numSwitches");
+  if (JP_.size() != depen + numSwitches)
+    throw std::invalid_argument(
+        "reducedPattern: cached pattern size does not match dimensions");
+
+  ReducedPattern pattern;
+  pattern.activeMap.assign(numSwitches, -1);
+  size_t numActive = 0;
+  for (size_t j = 0; j < numSwitches; ++j) {
+    if (isAlmostActive[j])
+      pattern.activeMap[j] = static_cast<int>(numActive++);
+  }
+
+  using BitWord = std::uint64_t;
+  constexpr size_t bitsPerWord = 64;
+  const size_t totalCols = indep + numSwitches;
+  const size_t words = (totalCols + bitsPerWord - 1) / bitsPerWord;
+
+  auto setBit = [](std::vector<BitWord> &bits, size_t bit) {
+    bits[bit / bitsPerWord] |= BitWord{1} << (bit % bitsPerWord);
+  };
+
+  // valueSupport[j] structurally describes |z_j| in terms of reduced sources.
+  // It contains x indices and active switch indices only. Active switches are
+  // represented by their new source column indep+j until remapping at output.
+  std::vector<std::vector<BitWord>> valueSupport(numSwitches);
+  std::vector<BitWord> scratch;
+
+  auto expandRow = [&](const uint *row, size_t switchLimit,
+                       std::vector<BitWord> &out) {
+    out.assign(words, 0);
+    for (uint p = 1; p <= row[0]; ++p) {
+      const size_t col = row[p];
+      if (col < indep) {
+        setBit(out, col);
+      } else {
+        const size_t switchIdx = col - indep;
+        // L is lower triangular, so switch rows only depend on earlier
+        // switches. Forward/self references are invalid and ignored.
+        if (switchIdx < switchLimit) {
+          const auto &support = valueSupport[switchIdx];
+          for (size_t w = 0; w < words; ++w)
+            out[w] |= support[w];
+        }
+      }
+    }
+  };
+
+  for (size_t j = 0; j < numSwitches; ++j) {
+    expandRow(JP_[depen + j], j, scratch);
+    if (isAlmostActive[j]) {
+      valueSupport[j].assign(words, 0);
+      setBit(valueSupport[j], indep + j);
+    } else {
+      valueSupport[j] = std::move(scratch);
+    }
+  }
+
+  pattern.rowptr.push_back(0);
+  auto emitRow = [&](const std::vector<BitWord> &bits, size_t reducedRow) {
+    for (size_t w = 0; w < words; ++w) {
+      BitWord word = bits[w];
+      for (size_t b = 0; b < bitsPerWord; ++b) {
+        if ((word & (BitWord{1} << b)) == 0)
+          continue;
+        const size_t fullCol = w * bitsPerWord + b;
+        size_t reducedCol = 0;
+        if (fullCol < indep) {
+          reducedCol = fullCol;
+        } else {
+          const int compact = pattern.activeMap[fullCol - indep];
+          if (compact < 0)
+            continue;
+          reducedCol = indep + static_cast<size_t>(compact);
+        }
+        pattern.colidx.push_back(static_cast<uint>(reducedCol));
+
+        const bool dependentRow = reducedRow < depen;
+        const bool independentCol = reducedCol < indep;
+        if (dependentRow && independentCol)
+          ++pattern.counts.y;
+        else if (dependentRow)
+          ++pattern.counts.j;
+        else if (independentCol)
+          ++pattern.counts.z;
+        else
+          ++pattern.counts.l;
+      }
+    }
+    pattern.rowptr.push_back(static_cast<uint>(pattern.colidx.size()));
+  };
+
+  // Rows [y ; z_active], active switches in ascending full-switch order.
+  for (size_t r = 0; r < depen; ++r) {
+    expandRow(JP_[r], numSwitches, scratch);
+    emitRow(scratch, r);
+  }
+  for (size_t j = 0; j < numSwitches; ++j) {
+    if (!isAlmostActive[j])
+      continue;
+    expandRow(JP_[depen + j], j, scratch);
+    emitRow(scratch, depen + static_cast<size_t>(pattern.activeMap[j]));
+  }
+
+  return pattern;
 }
 
 void generateSeedHess(int dimIn, const std::span<uint *> HP, double ***Seed,
