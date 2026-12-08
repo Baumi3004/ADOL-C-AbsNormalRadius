@@ -4,6 +4,9 @@
 #include <adolc/sparse/sparsematrix.h>
 #include <adolc/valuetape/sparseinfos.h>
 #include <cstdint>
+#ifdef _OPENMP
+#include <omp.h>
+#endif
 #include <span>
 #include <stdexcept>
 #include <utility>
@@ -102,6 +105,19 @@ void SparseJacInfos::initColoring(int dimOut, int dimIn) {
 void SparseJacInfos::generateSeedJac(const std::string &coloringVariant) {
   pimpl_->g_->GenerateSeedJacobian(&Seed_, &seedRows_, &seedClms_,
                                    "SMALLEST_LAST", coloringVariant);
+}
+
+void SparseJacInfos::generateSeedJacSerial(
+    const std::string &coloringVariant) {
+#ifdef _OPENMP
+  const int numThreads = omp_get_max_threads();
+  omp_set_num_threads(1);
+#endif
+  pimpl_->g_->GenerateSeedJacobian(&Seed_, &seedRows_, &seedClms_,
+                                   "SMALLEST_LAST", coloringVariant);
+#ifdef _OPENMP
+  omp_set_num_threads(numThreads);
+#endif
 }
 
 void SparseJacInfos::recoverRowFormatUserMem(SparseMatrix &sparseJac) const {

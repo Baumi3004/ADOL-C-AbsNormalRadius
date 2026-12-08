@@ -1242,7 +1242,7 @@ ADOLC_API int sparse_jac_reduced(
     reducedInfos.setJP(std::move(reducedRows));
     reducedInfos.nnzIn_ = static_cast<int>(pattern.nnz());
     reducedInfos.initColoring(depen + numActive, indep + numActive);
-    reducedInfos.generateSeedJac("ROW_PARTIAL_DISTANCE_TWO");
+    reducedInfos.generateSeedJacSerial("ROW_PARTIAL_DISTANCE_TWO");
     reducedInfos.seedClms_ = indep + numActive;
     cache.t_coloring += sparseProfileNow() - t_coloring_start;
     if (reducedInfos.Seed_ == nullptr) {

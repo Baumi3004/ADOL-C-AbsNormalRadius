@@ -81,6 +81,15 @@ struct ADOLC_API SparseJacInfos {
   /** @brief Generate and cache a Jacobian seed matrix. */
   void generateSeedJac(const std::string &coloringVariant);
   /**
+   * @brief Generate and cache a Jacobian seed matrix with serialized ColPack
+   *        coloring.
+   *
+   * ColPack's OpenMP coloring has an unsynchronized color-count update, which
+   * can under-allocate the seed matrix. This variant is used by the reduced
+   * sparse driver, where that race was observed.
+   */
+  void generateSeedJacSerial(const std::string &coloringVariant);
+  /**
    * @brief Recover row-compressed sparse Jacobian entries into `SparseMatrix`.
    *
    * @note The structure is adapted from ColPack's
